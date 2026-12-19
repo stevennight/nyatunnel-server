@@ -124,6 +124,53 @@ export function localPortProblem(raw: string): string {
   return ''
 }
 
+/** Optional port check (empty = default 80/443 for Web tunnels). */
+export function optionalPortProblem(raw: string, label = '端口'): string {
+  if (!raw.trim()) return ''
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return `${label}必须在 1–65535 之间`
+  return ''
+}
+
+/** Reports whether host is localhost or a loopback IP (127.0.0.0/8, ::1). */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase()
+  if (!h) return false
+  if (h === 'localhost' || h === '::1') return true
+  const v4 = h.startsWith('::ffff:') ? h.slice(7) : h
+  const parts = v4.split('.')
+  if (parts.length === 4 && parts.every((p) => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) {
+    return Number(parts[0]) === 127
+  }
+  return false
+}
+
+/** Formats a tunnel's upstream target for tables, cards and confirmation dialogs. */
+export function formatLocalTarget(t: {
+  type: string
+  localScheme?: string
+  localIp: string
+  localPort: number
+  localHttpsPort?: number
+  localPath?: string
+}): string {
+  const host = t.localIp.includes(':') && !t.localIp.startsWith('[') ? `[${t.localIp}]` : t.localIp
+  if (t.type !== 'https') {
+    return `${host}:${t.localPort}`
+  }
+  const scheme = t.localScheme || 'http'
+  const path = t.localPath || ''
+  if (scheme === 'auto') {
+    const hp = t.localPort || 80
+    const sp = t.localHttpsPort || 443
+    if (hp === 80 && sp === 443) return `http(s)://${host}${path}`
+    return `http(s)://${host}:${hp}/${sp}${path}`
+  }
+  const port = t.localPort || (scheme === 'https' ? 443 : 80)
+  const isDefault = (scheme === 'http' && port === 80) || (scheme === 'https' && port === 443)
+  return `${scheme}://${host}${isDefault ? '' : `:${port}`}${path}`
+}
+
 /** "TCP", "UDP" or "TCP 与 UDP": the port pool(s) a tunnel type takes its public port from. */
 export function poolLabel(type: string): string {
   return type === 'tcpudp' ? 'TCP 与 UDP' : type.toUpperCase()

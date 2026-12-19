@@ -9,12 +9,15 @@ import { ConfirmDialog, Empty, Loading, Modal, Notice, PageHead, Tag, TunnelStat
 import {
   bytes,
   dateTime,
+  formatLocalTarget,
   fromLocalInput,
   gbToMb,
+  isLoopbackHost,
   kbpsToMbps,
   localPortProblem,
   mbToGb,
   mbpsToKbps,
+  optionalPortProblem,
   parseAmount,
   poolLabel,
   quotaMb,
@@ -24,7 +27,7 @@ import {
 import { accessPolicies, tunnelTypes } from '../labels'
 import { POLL_MS } from '../query'
 import { useSession } from '../session'
-import type { AccessPolicy, AdminUser, Domain, LoginAccess, QuotaAction, RequestInput, Tunnel, TunnelInput, TunnelRequest, TunnelType, User } from '../types'
+import type { AccessPolicy, AdminUser, Domain, LocalScheme, LoginAccess, QuotaAction, RequestInput, Tunnel, TunnelInput, TunnelRequest, TunnelType, User } from '../types'
 import { RequestForm } from './requests'
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -159,12 +162,17 @@ export function TunnelsPage() {
                     )}
                   </td>
                   <td className="mono">
-                    {t.localIp}:{t.localPort}
+                    {formatLocalTarget(t)}
                     {t.clientCanEditLocal && (
                       <span className="hint" title="客户端可修改本地目标">
                         {' '}
                         ✎
                       </span>
+                    )}
+                    {!isLoopbackHost(t.localIp) && (
+                      <div>
+                        <Tag tone="warn">非本机</Tag>
+                      </div>
                     )}
                   </td>
                   <td>
@@ -271,8 +279,12 @@ export type FormState = {
   /** The full subdomain label (including a user's "<username>-" prefix). */
   subdomain: string
   remotePort: string
+  localScheme: LocalScheme
   localIp: string
   localPort: string
+  localHttpsPort: string
+  localPath: string
+  localTlsSkipVerify: boolean
   clientCanEditLocal: boolean
   localLoopbackOnly: boolean
   clientCanToggle: boolean
@@ -306,10 +318,14 @@ export function emptyForm(selfId: string): FormState {
     domainId: '',
     subdomain: '',
     remotePort: '',
+    localScheme: 'http',
     localIp: '127.0.0.1',
     localPort: '',
+    localHttpsPort: '',
+    localPath: '',
+    localTlsSkipVerify: false,
     clientCanEditLocal: false,
-    localLoopbackOnly: false,
+    localLoopbackOnly: true,
     clientCanToggle: true,
     enabled: true,
     note: '',
@@ -340,8 +356,12 @@ function formFromTunnel(t: Tunnel): FormState {
     domainId: t.domainId ?? '',
     subdomain: t.subdomain ?? '',
     remotePort: t.remotePort ? String(t.remotePort) : '',
+    localScheme: t.localScheme || 'http',
     localIp: t.localIp,
     localPort: String(t.localPort),
+    localHttpsPort: t.localHttpsPort > 0 ? String(t.localHttpsPort) : '',
+    localPath: t.localPath ?? '',
+    localTlsSkipVerify: t.localTlsSkipVerify ?? false,
     clientCanEditLocal: t.clientCanEditLocal,
     localLoopbackOnly: t.localLoopbackOnly,
     clientCanToggle: t.clientCanToggle,
@@ -384,8 +404,11 @@ export function formFromRequest(req: TunnelRequest, owner: Pick<User, 'role' | '
   const f = emptyForm(req.userId)
   f.type = p.type
   f.deviceId = req.deviceId ?? ''
+  f.localScheme = p.localScheme || 'http'
   f.localIp = p.localIp || '127.0.0.1'
   f.localPort = p.localPort ? String(p.localPort) : ''
+  f.localHttpsPort = p.localHttpsPort ? String(p.localHttpsPort) : ''
+  f.localPath = p.localPath ?? ''
   f.remotePort = p.remotePort ? String(p.remotePort) : ''
   if (p.durationHours && p.durationHours > 0) f.expiresAt = toLocalInput(now + p.durationHours * 3_600_000)
   const prefix = owner && owner.role !== 'admin' ? `${owner.username}-` : ''
@@ -540,8 +563,11 @@ export function TunnelForm({
       subdomain: https && !isCustom ? f.subdomain.trim().toLowerCase() : undefined,
       customDomain: https && isCustom ? domain?.name : undefined,
       remotePort: !https && f.remotePort.trim() ? Number(f.remotePort) : undefined,
+      localScheme: https ? f.localScheme : undefined,
       localIp: f.localIp.trim(),
       localPort: Number(f.localPort) || 0,
+      localHttpsPort: https && f.localScheme === 'auto' && f.localHttpsPort.trim() ? Number(f.localHttpsPort) : undefined,
+      localPath: https && f.localPath.trim() ? f.localPath.trim() : undefined,
       durationHours: hours,
       deviceId: f.deviceId || undefined,
     }
@@ -552,10 +578,25 @@ export function TunnelForm({
     setRefused(null)
     const name = f.name.trim()
     if (!NAME_RE.test(name)) return setProblem('名称只能包含小写字母、数字和连字符，最长 40 个字符')
-    const portProblem = localPortProblem(f.localPort)
-    if (portProblem) return setProblem(portProblem)
-    const localPort = Number(f.localPort)
-    if (!f.localIp.trim()) return setProblem('请填写本地地址')
+    if (!f.localIp.trim()) return setProblem('请填写目标地址')
+    let localPort = 0
+    let localHttpsPort = 0
+    if (https) {
+      const p1 = optionalPortProblem(f.localPort, f.localScheme === 'auto' ? 'HTTP 端口' : '目标端口')
+      if (p1) return setProblem(p1)
+      localPort = f.localPort.trim() ? Number(f.localPort) : f.localScheme === 'https' ? 443 : 80
+      if (f.localScheme === 'auto') {
+        const p2 = optionalPortProblem(f.localHttpsPort, 'HTTPS 端口')
+        if (p2) return setProblem(p2)
+        localHttpsPort = f.localHttpsPort.trim() ? Number(f.localHttpsPort) : 443
+      }
+      const lp = f.localPath.trim()
+      if (lp && !lp.startsWith('/')) return setProblem('子路径必须以 / 开头，例如 /subpath')
+    } else {
+      const portProblem = localPortProblem(f.localPort)
+      if (portProblem) return setProblem(portProblem)
+      localPort = Number(f.localPort)
+    }
     let remotePort: number | null = null
     if (https) {
       if (!domainId) return setProblem('请选择域名')
@@ -592,8 +633,12 @@ export function TunnelForm({
       domainId: https ? domainId : null,
       subdomain: https && !isCustom ? f.subdomain.trim().toLowerCase() : null,
       remotePort,
+      localScheme: https ? f.localScheme : 'http',
       localIp: f.localIp.trim(),
       localPort,
+      localHttpsPort: https && f.localScheme === 'auto' ? localHttpsPort : 0,
+      localPath: https ? f.localPath.trim() : '',
+      localTlsSkipVerify: https && (f.localScheme === 'https' || f.localScheme === 'auto') && f.localTlsSkipVerify,
       clientCanEditLocal: f.clientCanEditLocal,
       localLoopbackOnly: f.localLoopbackOnly,
       clientCanToggle: f.clientCanToggle,
@@ -636,7 +681,13 @@ export function TunnelForm({
             )}
           </Notice>
         )}
-        {!isAdmin && !tunnel && <Notice>在你的自助额度内创建；超出额度（类型、数量）时可以改为提交申请。带宽和有效期会被限制在额度以内。</Notice>}
+        {approve && !isLoopbackHost(approve.payload.localIp) && (
+          <Notice tone="warn">
+            <b>注意：申请的目标是非本机回环地址（<span className="mono">{approve.payload.localIp}</span>）</b>
+            <div>这会通过设备暴露局域网其他主机或外部域名。默认已勾选“仅允许本机回环地址”，确认风险可控后再手动取消勾选并批准。</div>
+          </Notice>
+        )}
+        {!isAdmin && !tunnel && <Notice>在你的自助额度内创建；超出额度（类型、数量、非本机目标）时可以改为提交申请。带宽和有效期会被限制在额度以内。</Notice>}
         <div className="fs">
           <h4>基本信息</h4>
           <div className="row">
@@ -750,35 +801,44 @@ export function TunnelForm({
                 </div>
               </div>
               <div className="row">
-                <span className="label">协议</span>
+                <span className="label">访问协议</span>
                 <div>
-                  <label className="chk">
-                    <input
-                      type="checkbox"
-                      checked={f.enableHttps}
-                      onChange={(e) => {
-                        const on = e.target.checked
-                        setF((s) => ({ ...s, enableHttps: on, forceHttps: on ? s.forceHttps : false }))
-                      }}
-                    />
-                    开启 HTTPS
-                  </label>
-                  <label className="chk">
-                    <input
-                      type="checkbox"
-                      checked={f.enableHttps && f.forceHttps}
-                      disabled={!f.enableHttps}
-                      onChange={(e) => set('forceHttps', e.target.checked)}
-                    />
-                    强制跳转 HTTPS（将 HTTP 访问重定向到 HTTPS）
-                  </label>
+                  <div className="seg" role="radiogroup" aria-label="公网访问协议">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={f.enableHttps && f.forceHttps}
+                      className={f.enableHttps && f.forceHttps ? 'on' : undefined}
+                      onClick={() => setF((s) => ({ ...s, enableHttps: true, forceHttps: true }))}
+                    >
+                      仅 HTTPS
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={f.enableHttps && !f.forceHttps}
+                      className={f.enableHttps && !f.forceHttps ? 'on' : undefined}
+                      onClick={() => setF((s) => ({ ...s, enableHttps: true, forceHttps: false }))}
+                    >
+                      HTTP + HTTPS
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!f.enableHttps}
+                      className={!f.enableHttps ? 'on' : undefined}
+                      onClick={() => setF((s) => ({ ...s, enableHttps: false, forceHttps: false }))}
+                    >
+                      仅 HTTP
+                    </button>
+                  </div>
                   <div className="hint">
                     {!f.enableHttps
-                      ? '仅提供明文 HTTP 访问（端口 80），不申请 TLS 证书；适用于需避免浏览器混合内容拦截的测试场景。'
+                      ? '仅提供明文 HTTP 访问（端口 80），不签发 TLS 证书；适用于需避免混合内容拦截的测试场景。'
                       : f.forceHttps
                         ? isCustom
-                          ? '由前置的 Caddy 在访客首次访问时自动签发证书（仅对已生效的自定义域名）。'
-                          : `由前置的 Caddy 负责证书（${domain ? `*.${domain.name}` : '通配证书'}，DNS-01 自动续期）。`
+                          ? '自动将 HTTP 重定向到 HTTPS；由前置 Caddy 在首次访问时签发证书（仅对已生效的自定义域名）。'
+                          : `自动将 HTTP 重定向到 HTTPS；由前置 Caddy 负责证书（${domain ? `*.${domain.name}` : '通配证书'}，DNS-01 自动续期）。`
                         : '同时允许 HTTP 与 HTTPS 直接访问，不自动跳转。'}
                   </div>
                 </div>
@@ -803,35 +863,143 @@ export function TunnelForm({
         </div>
 
         <div className="fs">
-          <h4>本地目标</h4>
-          <div className="row">
-            <label htmlFor="tf-ip">地址</label>
-            <div className="inline">
-              <input id="tf-ip" className="inp mono" value={f.localIp} onChange={(e) => set('localIp', e.target.value)} placeholder="127.0.0.1" />
-              <span>:</span>
+          <h4>转发目标</h4>
+          {https ? (
+            <>
+              <div className="row">
+                <label htmlFor="tf-scheme">上游协议</label>
+                <div>
+                  <select id="tf-scheme" className="inp" value={f.localScheme} onChange={(e) => set('localScheme', e.target.value as LocalScheme)}>
+                    <option value="http">HTTP</option>
+                    <option value="https">HTTPS</option>
+                    <option value="auto">协议透传（HTTP→HTTP，HTTPS→HTTPS）</option>
+                  </select>
+                  {f.localScheme === 'auto' && f.enableHttps && f.forceHttps && (
+                    <div className="hint">当前公网入口为“仅 HTTPS”，协议透传将始终以 HTTPS 转发上游。</div>
+                  )}
+                  {f.localScheme === 'auto' && !f.enableHttps && (
+                    <div className="hint">当前公网入口为“仅 HTTP”，协议透传将始终以 HTTP 转发上游。</div>
+                  )}
+                </div>
+              </div>
+              <div className="row">
+                <label htmlFor="tf-ip">{f.localLoopbackOnly ? '本地地址' : '主机 / 域名'}</label>
+                <div>
+                  {f.localScheme === 'auto' ? (
+                    <div className="inline wrap">
+                      <input
+                        id="tf-ip"
+                        className="inp mono"
+                        value={f.localIp}
+                        onChange={(e) => set('localIp', e.target.value)}
+                        placeholder={f.localLoopbackOnly ? '127.0.0.1' : '127.0.0.1 或 example.com'}
+                      />
+                      <span>HTTP:</span>
+                      <input
+                        className="inp mono narrow"
+                        aria-label="HTTP 端口"
+                        inputMode="numeric"
+                        value={f.localPort}
+                        onChange={(e) => set('localPort', e.target.value)}
+                        placeholder="80"
+                      />
+                      <span>HTTPS:</span>
+                      <input
+                        className="inp mono narrow"
+                        aria-label="HTTPS 端口"
+                        inputMode="numeric"
+                        value={f.localHttpsPort}
+                        onChange={(e) => set('localHttpsPort', e.target.value)}
+                        placeholder="443"
+                      />
+                    </div>
+                  ) : (
+                    <div className="inline">
+                      <input
+                        id="tf-ip"
+                        className="inp mono"
+                        value={f.localIp}
+                        onChange={(e) => set('localIp', e.target.value)}
+                        placeholder={f.localLoopbackOnly ? '127.0.0.1' : '127.0.0.1 或 example.com'}
+                      />
+                      <span>:</span>
+                      <input
+                        className="inp mono narrow"
+                        aria-label="本地端口"
+                        inputMode="numeric"
+                        value={f.localPort}
+                        onChange={(e) => set('localPort', e.target.value)}
+                        placeholder={f.localScheme === 'https' ? '443' : '80'}
+                      />
+                    </div>
+                  )}
+                  <div className="hint">
+                    {f.localLoopbackOnly
+                      ? '仅允许本机回环地址（127.0.0.1 / ::1 / localhost）；端口留空使用默认端口。'
+                      : '支持 IP 或域名（如 example.com、nas.local）；端口留空使用默认端口（80 / 443）。'}
+                  </div>
+                </div>
+              </div>
+              <div className="row">
+                <label htmlFor="tf-path">子路径</label>
+                <div>
+                  <input id="tf-path" className="inp mono" value={f.localPath} onChange={(e) => set('localPath', e.target.value)} placeholder="留空表示根路径，例如 /subpath" />
+                  <div className="hint">可选。填写后会将访问路径自动拼接到该前缀下（并改写同域 3xx 跳转）。</div>
+                </div>
+              </div>
+              {(f.localScheme === 'https' || f.localScheme === 'auto') && (
+                <label className="chk">
+                  <input type="checkbox" checked={f.localTlsSkipVerify} onChange={(e) => set('localTlsSkipVerify', e.target.checked)} />
+                  跳过上游 TLS 证书校验（适用于内网自签证书服务）
+                </label>
+              )}
+              <div className="row">
+                <label htmlFor="tf-host">Host 头改写</label>
+                <div>
+                  <input id="tf-host" className="inp mono" value={f.hostRewrite} onChange={(e) => set('hostRewrite', e.target.value)} placeholder="留空自动处理，例如 example.com" />
+                  <div className="hint">留空时：目标为域名会自动使用目标域名（含 SNI）；目标为 IP / localhost 时保留公网 Host。</div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="row">
+                <label htmlFor="tf-ip">地址</label>
+                <div className="inline">
+                  <input id="tf-ip" className="inp mono" value={f.localIp} onChange={(e) => set('localIp', e.target.value)} placeholder="127.0.0.1" />
+                  <span>:</span>
+                  <input
+                    className="inp mono narrow"
+                    aria-label="本地端口"
+                    inputMode="numeric"
+                    value={f.localPort}
+                    onChange={(e) => set('localPort', e.target.value)}
+                    placeholder="端口"
+                  />
+                </div>
+              </div>
+              <div className="hint" style={{ marginBottom: 8 }}>设备上要转发的服务，例如 127.0.0.1:25565。本地端口必填，不会自动分配。</div>
+            </>
+          )}
+          <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--line)' }}>
+            <label className="chk">
               <input
-                className="inp mono narrow"
-                aria-label="本地端口"
-                inputMode="numeric"
-                value={f.localPort}
-                onChange={(e) => set('localPort', e.target.value)}
-                placeholder="端口"
+                type="checkbox"
+                checked={f.localLoopbackOnly}
+                disabled={!isAdmin && (!tunnel || tunnel.localLoopbackOnly)}
+                onChange={(e) => set('localLoopbackOnly', e.target.checked)}
               />
-            </div>
+              仅允许本机回环地址（127.0.0.0/8、::1、localhost）{!isAdmin && (!tunnel || tunnel.localLoopbackOnly) && '（如需代理其他地址请提交申请）'}
+            </label>
+            <label className="chk">
+              <input type="checkbox" checked={f.clientCanEditLocal} onChange={(e) => set('clientCanEditLocal', e.target.checked)} />
+              允许客户端修改本地目标地址
+            </label>
+            <label className="chk">
+              <input type="checkbox" checked={f.clientCanToggle} onChange={(e) => set('clientCanToggle', e.target.checked)} />
+              允许客户端自行暂停 / 启用
+            </label>
           </div>
-          <div className="hint" style={{ marginBottom: 8 }}>设备上要转发的服务，例如 127.0.0.1:25565。本地端口必填，不会自动分配。</div>
-          <label className="chk">
-            <input type="checkbox" checked={f.clientCanEditLocal} onChange={(e) => set('clientCanEditLocal', e.target.checked)} />
-            允许客户端修改本地目标地址
-          </label>
-          <label className="chk">
-            <input type="checkbox" checked={f.localLoopbackOnly} onChange={(e) => set('localLoopbackOnly', e.target.checked)} />
-            本地目标仅允许回环地址（127.0.0.0/8、::1）
-          </label>
-          <label className="chk">
-            <input type="checkbox" checked={f.clientCanToggle} onChange={(e) => set('clientCanToggle', e.target.checked)} />
-            允许客户端自行暂停 / 启用
-          </label>
         </div>
 
         <div className="fs" role="group" aria-label="访问控制">
@@ -918,16 +1086,10 @@ export function TunnelForm({
             </div>
           </div>
           {https && (
-            <>
-              <label className="chk">
-                <input type="checkbox" checked={f.interstitial} onChange={(e) => set('interstitial', e.target.checked)} />
-                首次访问显示风险提示页（防钓鱼）
-              </label>
-              <div className="row">
-                <label htmlFor="tf-host">Host 头改写</label>
-                <input id="tf-host" className="inp mono" value={f.hostRewrite} onChange={(e) => set('hostRewrite', e.target.value)} placeholder="不改写，例如 localhost:8080" />
-              </div>
-            </>
+            <label className="chk">
+              <input type="checkbox" checked={f.interstitial} onChange={(e) => set('interstitial', e.target.checked)} />
+              首次访问显示风险提示页（防钓鱼）
+            </label>
           )}
         </div>
 

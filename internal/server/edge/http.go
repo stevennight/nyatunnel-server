@@ -2,19 +2,23 @@ package edge
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"html"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/stevennight/nyatunnel-common/tunnelproto"
 
 	"nyatunnel-server/internal/server/hub"
+	"nyatunnel-server/internal/server/store"
 )
 
 var errTooManyConns = errors.New("edge: connection limit reached")
@@ -34,25 +38,193 @@ type httpProxy struct {
 	rp        *httputil.ReverseProxy
 }
 
+func (e *Edge) dialStream(ctx context.Context, r *route, client string, useTLS bool) (net.Conn, *meter, error) {
+	m, ok := e.acquire(r)
+	if !ok {
+		return nil, nil, errTooManyConns
+	}
+	var c net.Conn
+	var err error
+	if sd, ok := e.opt.Dialer.(StreamDialer); ok {
+		c, err = sd.DialStream(ctx, r.DeviceID, r.TunnelID, "tcp", useTLS, client)
+	} else {
+		c, err = e.opt.Dialer.Dial(ctx, r.DeviceID, r.TunnelID, "tcp", client)
+	}
+	if err != nil {
+		m.active.Add(-1)
+		return nil, nil, err
+	}
+	return e.metered(c, m), m, nil
+}
+
+func (r *route) upstreamScheme(visitorProto string) string {
+	switch r.LocalScheme {
+	case store.SchemeHTTPS:
+		return "https"
+	case store.SchemeAuto:
+		if visitorProto == "https" {
+			return "https"
+		}
+		return "http"
+	default:
+		return "http"
+	}
+}
+
+func (r *route) upstreamPort(scheme string) int {
+	switch r.LocalScheme {
+	case store.SchemeAuto:
+		if scheme == "https" {
+			if r.LocalHTTPSPort > 0 {
+				return r.LocalHTTPSPort
+			}
+			return 443
+		}
+		if r.LocalPort > 0 {
+			return r.LocalPort
+		}
+		return 80
+	case store.SchemeHTTPS:
+		if r.LocalPort > 0 {
+			return r.LocalPort
+		}
+		return 443
+	default:
+		if r.LocalPort > 0 {
+			return r.LocalPort
+		}
+		return 80
+	}
+}
+
+func isDomainHost(host string) bool {
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return false
+	}
+	_, err := netip.ParseAddr(host)
+	return err != nil
+}
+
+func (r *route) upstreamHostHeader(scheme, inHost string) string {
+	if r.HostRewrite != "" {
+		return r.HostRewrite
+	}
+	if isDomainHost(r.LocalHost) {
+		port := r.upstreamPort(scheme)
+		if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+			return r.LocalHost
+		}
+		return net.JoinHostPort(r.LocalHost, strconv.Itoa(port))
+	}
+	return inHost
+}
+
+func (r *route) upstreamSNI() string {
+	if r.HostRewrite != "" {
+		h := stripPort(r.HostRewrite)
+		if isDomainHost(h) {
+			return h
+		}
+	}
+	if isDomainHost(r.LocalHost) {
+		return r.LocalHost
+	}
+	return ""
+}
+
+func joinUpstreamPath(prefix, reqPath, reqRawPath string) (path, rawPath string) {
+	if prefix == "" {
+		return reqPath, reqRawPath
+	}
+	if reqPath == "" {
+		return prefix + "/", ""
+	}
+	if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	path = prefix + reqPath
+	if reqRawPath != "" {
+		if !strings.HasPrefix(reqRawPath, "/") {
+			reqRawPath = "/" + reqRawPath
+		}
+		rawPath = prefix + reqRawPath
+	}
+	return path, rawPath
+}
+
+func rewriteLocation(loc string, r *route, inHost, visitorProto, upScheme string) string {
+	if loc == "" {
+		return ""
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return loc
+	}
+	changed := false
+	// Absolute redirect pointing at the upstream host (or rewritten host): map back to the public entry.
+	if u.Host != "" {
+		upHost := strings.ToLower(stripPort(r.upstreamHostHeader(upScheme, inHost)))
+		locHost := strings.ToLower(stripPort(u.Host))
+		if upHost != "" && locHost == upHost && (u.Scheme == "http" || u.Scheme == "https") {
+			u.Scheme = visitorProto
+			u.Host = inHost
+			changed = true
+		} else {
+			return loc
+		}
+	}
+	if r.LocalPath != "" {
+		if u.Path == r.LocalPath {
+			u.Path = "/"
+			u.RawPath = ""
+			changed = true
+		} else if strings.HasPrefix(u.Path, r.LocalPath+"/") {
+			u.Path = strings.TrimPrefix(u.Path, r.LocalPath)
+			if u.RawPath != "" && strings.HasPrefix(u.RawPath, r.LocalPath+"/") {
+				u.RawPath = strings.TrimPrefix(u.RawPath, r.LocalPath)
+			} else {
+				u.RawPath = ""
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return loc
+	}
+	return u.String()
+}
+
 func newHTTPProxy(e *Edge) *httpProxy {
 	p := &httpProxy{e: e}
 	p.transport = &http.Transport{
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			r, _ := ctx.Value(routeKey).(*route)
 			client, _ := ctx.Value(clientKey).(string)
 			if r == nil {
 				return nil, errors.New("edge: no route in context")
 			}
-			m, ok := e.acquire(r)
-			if !ok {
-				return nil, errTooManyConns
+			c, _, err := e.dialStream(ctx, r, client, false)
+			return c, err
+		},
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			r, _ := ctx.Value(routeKey).(*route)
+			client, _ := ctx.Value(clientKey).(string)
+			if r == nil {
+				return nil, errors.New("edge: no route in context")
 			}
-			c, err := e.opt.Dialer.Dial(ctx, r.DeviceID, r.TunnelID, "tcp", client)
+			c, _, err := e.dialStream(ctx, r, client, true)
 			if err != nil {
-				m.active.Add(-1)
 				return nil, err
 			}
-			return e.metered(c, m), nil
+			tc := tls.Client(c, &tls.Config{
+				ServerName:         r.upstreamSNI(),
+				InsecureSkipVerify: r.LocalTLSSkipVerify,
+			})
+			if err := tc.HandshakeContext(ctx); err != nil {
+				c.Close()
+				return nil, err
+			}
+			return tc, nil
 		},
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       60 * time.Second,
@@ -64,16 +236,45 @@ func newHTTPProxy(e *Edge) *httpProxy {
 		FlushInterval: -1, // stream responses (SSE, downloads) as they come
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			r := pr.In.Context().Value(routeKey).(*route)
-			pr.SetURL(&url.URL{Scheme: "http", Host: r.TunnelID + ":80"})
-			pr.Out.Host = pr.In.Host // the local service sees the public host name
-			if r.HostRewrite != "" {
-				pr.Out.Host = r.HostRewrite
+			visitorProto := e.opt.RealIP.Proto(pr.In)
+			scheme := r.upstreamScheme(visitorProto)
+			port := r.upstreamPort(scheme)
+			pr.SetURL(&url.URL{Scheme: scheme, Host: fmt.Sprintf("%s:%d", r.TunnelID, port)})
+			if r.LocalPath != "" {
+				pr.Out.URL.Path, pr.Out.URL.RawPath = joinUpstreamPath(r.LocalPath, pr.Out.URL.Path, pr.Out.URL.RawPath)
 			}
+			pr.Out.Host = r.upstreamHostHeader(scheme, pr.In.Host)
 			client, _ := pr.In.Context().Value(clientKey).(string)
 			pr.Out.Header.Set("X-Forwarded-For", client)
 			pr.Out.Header.Set("X-Real-IP", client)
 			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
-			pr.Out.Header.Set("X-Forwarded-Proto", e.opt.RealIP.Proto(pr.In))
+			pr.Out.Header.Set("X-Forwarded-Proto", visitorProto)
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+				return nil
+			}
+			loc := resp.Header.Get("Location")
+			if loc == "" {
+				return nil
+			}
+			req := resp.Request
+			r, _ := req.Context().Value(routeKey).(*route)
+			if r == nil {
+				return nil
+			}
+			inHost := req.Header.Get("X-Forwarded-Host")
+			if inHost == "" {
+				inHost = req.Host
+			}
+			visitorProto := req.Header.Get("X-Forwarded-Proto")
+			if visitorProto == "" {
+				visitorProto = "https"
+			}
+			if rewritten := rewriteLocation(loc, r, inHost, visitorProto, r.upstreamScheme(visitorProto)); rewritten != loc {
+				resp.Header.Set("Location", rewritten)
+			}
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			switch {

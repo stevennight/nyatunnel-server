@@ -139,7 +139,7 @@ describe('tunnel form', () => {
     expect(calls.some((c) => c.method === 'POST')).toBe(false)
   })
 
-  it('toggles enableHttps and forceHttps and updates the preview URL', async () => {
+  it('switches public protocol mode (HTTPS-only / HTTP+HTTPS / HTTP-only) and updates preview URL', async () => {
     const calls = mockApi({ ...adminRoutes(), 'POST /tunnels': { status: 201, body: { tunnel: tunnel({ enableHttps: false, forceHttps: false }) } } })
     renderAt('/tunnels')
     const user = userEvent.setup()
@@ -151,16 +151,18 @@ describe('tunnel form', () => {
     await user.type(within(form).getByLabelText('子域名'), 'plain')
     await user.type(within(form).getByLabelText('本地端口'), '8080')
 
-    const enableBox = within(form).getByLabelText('开启 HTTPS')
-    const forceBox = within(form).getByLabelText(/强制跳转 HTTPS/)
-    expect(enableBox).toBeChecked()
-    expect(forceBox).toBeChecked()
+    const httpsOnly = within(form).getByRole('radio', { name: '仅 HTTPS' })
+    const both = within(form).getByRole('radio', { name: 'HTTP + HTTPS' })
+    const httpOnly = within(form).getByRole('radio', { name: '仅 HTTP' })
+    expect(httpsOnly).toBeChecked()
     expect(within(form).getByText('https://plain.dev.example.com')).toBeInTheDocument()
 
-    await user.click(enableBox)
-    expect(enableBox).not.toBeChecked()
-    expect(forceBox).not.toBeChecked()
-    expect(forceBox).toBeDisabled()
+    await user.click(both)
+    expect(both).toBeChecked()
+    expect(within(form).getByText(/同时支持 http:\/\//)).toBeInTheDocument()
+
+    await user.click(httpOnly)
+    expect(httpOnly).toBeChecked()
     expect(within(form).getByText('http://plain.dev.example.com')).toBeInTheDocument()
 
     await user.click(within(form).getByRole('button', { name: '创建' }))
@@ -169,6 +171,42 @@ describe('tunnel form', () => {
       type: 'https',
       enableHttps: false,
       forceHttps: false,
+      localLoopbackOnly: true,
+    })
+  })
+
+  it('configures upstream HTTPS domain, subpath, skip TLS verify and non-loopback', async () => {
+    const calls = mockApi({ ...adminRoutes(), 'POST /tunnels': { status: 201, body: { tunnel: tunnel() } } })
+    renderAt('/tunnels')
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: /新建隧道/ }))
+    const form = await screen.findByRole('form', { name: '隧道表单' })
+    await waitFor(() => expect(within(form).getByLabelText('所属用户')).toHaveValue('usr_admin'))
+
+    // Loopback-only is checked by default; admin can uncheck it to proxy a domain.
+    const loopbackBox = within(form).getByLabelText(/仅允许本机回环地址/)
+    expect(loopbackBox).toBeChecked()
+    await user.click(loopbackBox)
+
+    await user.type(within(form).getByLabelText('名称'), 'ext-app')
+    await user.type(within(form).getByLabelText('子域名'), 'ext')
+    await user.selectOptions(within(form).getByLabelText('上游协议'), 'https')
+    const hostInput = within(form).getByLabelText('主机 / 域名')
+    await user.clear(hostInput)
+    await user.type(hostInput, 'example.com')
+    await user.type(within(form).getByLabelText('子路径'), '/subpath')
+    await user.click(within(form).getByLabelText(/跳过上游 TLS 证书校验/))
+
+    await user.click(within(form).getByRole('button', { name: '创建' }))
+    await waitFor(() => expect(calls.some((c) => c.method === 'POST')).toBe(true))
+    expect(calls.find((c) => c.method === 'POST')!.body).toMatchObject({
+      type: 'https',
+      localScheme: 'https',
+      localIp: 'example.com',
+      localPort: 443,
+      localPath: '/subpath',
+      localTlsSkipVerify: true,
+      localLoopbackOnly: false,
     })
   })
 })

@@ -22,6 +22,11 @@ type Dialer interface {
 	Dial(ctx context.Context, deviceID, tunnelID, proto, remoteAddr string) (net.Conn, error)
 }
 
+// StreamDialer is an optional extension of Dialer that carries the TLS hint for auto-scheme Web tunnels.
+type StreamDialer interface {
+	DialStream(ctx context.Context, deviceID, tunnelID, proto string, tls bool, remoteAddr string) (net.Conn, error)
+}
+
 // Options configures an Edge.
 type Options struct {
 	Store  *store.Store
@@ -76,6 +81,13 @@ type route struct {
 
 	EnableHTTPS bool
 	ForceHTTPS  bool
+
+	LocalScheme        string
+	LocalHost          string
+	LocalPort          int
+	LocalHTTPSPort     int
+	LocalPath          string
+	LocalTLSSkipVerify bool
 }
 
 func (r *route) live(now time.Time) bool {
@@ -177,6 +189,8 @@ func (e *Edge) routeFor(t *store.Tunnel) *route {
 		Interstitial: t.Interstitial, HostRewrite: t.HostRewrite,
 		BandwidthKbps: t.BandwidthKbps, MaxConns: t.MaxConns, QuotaMB: t.MonthlyQuotaMB, QuotaAction: t.QuotaAction,
 		EnableHTTPS: t.EnableHTTPS, ForceHTTPS: t.ForceHTTPS,
+		LocalScheme: t.LocalScheme, LocalHost: t.LocalIP, LocalPort: t.LocalPort,
+		LocalHTTPSPort: t.LocalHTTPSPort, LocalPath: t.LocalPath, LocalTLSSkipVerify: t.LocalTLSSkipVerify,
 	}
 	if t.DeviceID != nil {
 		r.DeviceID = *t.DeviceID

@@ -58,3 +58,27 @@ func TestNames(t *testing.T) {
 		t.Error("domains")
 	}
 }
+
+func TestWebLocalTarget(t *testing.T) {
+	s, h, p, err := WebLocalTarget("https", "Example.COM", 0, 0, "/subpath/", false)
+	if err != nil || s != "https" || h != "example.com" || p != "/subpath" {
+		t.Fatalf("got (%q, %q, %q, %v)", s, h, p, err)
+	}
+	if _, _, _, err := WebLocalTarget("https", "example.com", 443, 0, "", true); err == nil {
+		t.Error("domain accepted when loopbackOnly=true")
+	}
+	if _, _, _, err := WebLocalTarget("auto", "nas.local", 8080, 8443, "/app", false); err != nil {
+		t.Fatalf("auto dual port rejected: %v", err)
+	}
+	if _, _, _, err := WebLocalTarget("http", "127.0.0.1", 8080, 8443, "", true); err == nil {
+		t.Error("localHttpsPort accepted in http mode")
+	}
+	for _, badPath := range []string{"subpath", "/a/../b", "/a?b=1", "/a#b", "/a//b"} {
+		if _, err := NormalizeLocalPath(badPath); err == nil {
+			t.Errorf("bad path %q accepted", badPath)
+		}
+	}
+	if _, _, _, err := WebLocalTarget("http", "999.999.999.999", 80, 0, "", false); err == nil {
+		t.Error("broken numeric IP accepted as hostname")
+	}
+}

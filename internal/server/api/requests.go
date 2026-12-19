@@ -65,12 +65,19 @@ func (s *server) handleListRequests(w http.ResponseWriter, r *http.Request, p *p
 // validRequest checks a request payload loosely: the administrator decides the details.
 func validRequest(pl *store.RequestPayload, reason string) error {
 	switch pl.Type {
-	case store.TypeHTTPS, store.TypeTCP, store.TypeUDP, store.TypeTCPUDP:
+	case store.TypeHTTPS:
+		scheme, host, path, err := rules.WebLocalTarget(pl.LocalScheme, pl.LocalIP, pl.LocalPort, pl.LocalHTTPSPort, pl.LocalPath, false)
+		if err != nil {
+			return err
+		}
+		pl.LocalScheme, pl.LocalIP, pl.LocalPath = scheme, host, path
+	case store.TypeTCP, store.TypeUDP, store.TypeTCPUDP:
+		if err := rules.LocalTarget(pl.LocalIP, pl.LocalPort, false); err != nil {
+			return err
+		}
+		pl.LocalScheme, pl.LocalHTTPSPort, pl.LocalPath = "", 0, ""
 	default:
 		return &rules.Error{Code: "invalid_type", Message: "类型必须是 https、tcp、udp 或 tcpudp"}
-	}
-	if err := rules.LocalTarget(pl.LocalIP, pl.LocalPort, false); err != nil {
-		return err
 	}
 	if pl.DurationHours < 0 || pl.DurationHours > 24*366 {
 		return &rules.Error{Code: "invalid_duration", Message: "时长无效"}
@@ -155,7 +162,12 @@ func (s *server) DeviceRequest(ctx context.Context, deviceID string, req tunnelp
 	case "30d":
 		hours = 24 * 30
 	}
-	pl := store.RequestPayload{Type: req.Type, Subdomain: req.Subdomain, LocalIP: req.LocalIP, LocalPort: req.LocalPort, DurationHours: hours}
+	pl := store.RequestPayload{
+		Type: req.Type, Subdomain: req.Subdomain,
+		LocalScheme: req.LocalScheme, LocalIP: req.LocalIP, LocalPort: req.LocalPort,
+		LocalHTTPSPort: req.LocalHTTPSPort, LocalPath: req.LocalPath,
+		DurationHours: hours,
+	}
 	q, err := s.createRequest(ctx, u, &d.ID, pl, req.Reason)
 	if err != nil {
 		return err

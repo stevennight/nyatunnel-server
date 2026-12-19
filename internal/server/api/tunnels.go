@@ -29,8 +29,12 @@ type tunnelView struct {
 	Host               *string `json:"host"`
 	RemotePort         *int    `json:"remotePort"`
 	PublicURL          string  `json:"publicUrl"`
+	LocalScheme        string  `json:"localScheme"`
 	LocalIP            string  `json:"localIp"`
 	LocalPort          int     `json:"localPort"`
+	LocalHTTPSPort     int     `json:"localHttpsPort"`
+	LocalPath          string  `json:"localPath"`
+	LocalTLSSkipVerify bool    `json:"localTlsSkipVerify"`
 	ClientCanEditLocal bool    `json:"clientCanEditLocal"`
 	LocalLoopbackOnly  bool    `json:"localLoopbackOnly"`
 	ClientCanToggle    bool    `json:"clientCanToggle"`
@@ -66,7 +70,9 @@ type tunnelView struct {
 func (s *server) viewTunnel(t *store.Tunnel, users, devices map[string]string, month map[string]store.TrafficTotal) tunnelView {
 	v := tunnelView{
 		ID: t.ID, UserID: t.UserID, Username: users[t.UserID], DeviceID: t.DeviceID, Name: t.Name, Type: t.Type, DomainID: t.DomainID,
-		Subdomain: t.Subdomain, Host: t.Host, RemotePort: t.RemotePort, PublicURL: s.Hub.PublicURL(t), LocalIP: t.LocalIP, LocalPort: t.LocalPort,
+		Subdomain: t.Subdomain, Host: t.Host, RemotePort: t.RemotePort, PublicURL: s.Hub.PublicURL(t),
+		LocalScheme: t.LocalScheme, LocalIP: t.LocalIP, LocalPort: t.LocalPort,
+		LocalHTTPSPort: t.LocalHTTPSPort, LocalPath: t.LocalPath, LocalTLSSkipVerify: t.LocalTLSSkipVerify,
 		ClientCanEditLocal: t.ClientCanEditLocal, LocalLoopbackOnly: t.LocalLoopbackOnly, ClientCanToggle: t.ClientCanToggle,
 		Enabled: t.Enabled, PausedByClient: t.PausedByClient, Note: t.Note, ExpiresAt: t.ExpiresAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		AccessPolicy: t.AccessPolicy, BasicUsername: t.BasicUsername, HasPassword: t.AccessPasswordHash != "", IPAllowlist: t.IPAllowlist,
@@ -157,8 +163,12 @@ type tunnelInput struct {
 	DomainID           *string `json:"domainId"`
 	Subdomain          *string `json:"subdomain"`
 	RemotePort         *int    `json:"remotePort"` // tcp/udp: nil or 0 picks a free port from the pool
+	LocalScheme        string  `json:"localScheme"`
 	LocalIP            string  `json:"localIp"`
 	LocalPort          int     `json:"localPort"`
+	LocalHTTPSPort     int     `json:"localHttpsPort"`
+	LocalPath          string  `json:"localPath"`
+	LocalTLSSkipVerify bool    `json:"localTlsSkipVerify"`
 	ClientCanEditLocal bool    `json:"clientCanEditLocal"`
 	LocalLoopbackOnly  bool    `json:"localLoopbackOnly"`
 	ClientCanToggle    bool    `json:"clientCanToggle"`
@@ -289,6 +299,11 @@ func (s *server) selfService(w http.ResponseWriter, r *http.Request, p *principa
 	if q.Interstitial && in.Type == store.TypeHTTPS {
 		in.Interstitial = true
 	}
+	// Normal users cannot disable loopback-only restriction via self-service; non-loopback targets
+	// require an administrator's approval through a tunnel request.
+	if old == nil || old.LocalLoopbackOnly {
+		in.LocalLoopbackOnly = true
+	}
 	return true
 }
 
@@ -324,10 +339,6 @@ func (s *server) applyTunnelInput(w http.ResponseWriter, r *http.Request, t *sto
 			return bad("invalid_device", "设备必须属于该用户且未被吊销")
 		}
 	}
-	if err := rules.LocalTarget(strings.TrimSpace(in.LocalIP), in.LocalPort, in.LocalLoopbackOnly); err != nil {
-		s.fail(w, "tunnel", err)
-		return false
-	}
 	if in.ExpiresAt != nil && *in.ExpiresAt <= 0 {
 		in.ExpiresAt = nil
 	}
@@ -336,7 +347,6 @@ func (s *server) applyTunnelInput(w http.ResponseWriter, r *http.Request, t *sto
 	}
 
 	t.UserID, t.DeviceID, t.Name, t.Type = owner.ID, in.DeviceID, in.Name, in.Type
-	t.LocalIP, t.LocalPort = strings.TrimSpace(in.LocalIP), in.LocalPort
 	t.ClientCanEditLocal, t.LocalLoopbackOnly, t.ClientCanToggle = in.ClientCanEditLocal, in.LocalLoopbackOnly, in.ClientCanToggle
 	t.Enabled, t.Note, t.ExpiresAt = in.Enabled, strings.TrimSpace(in.Note), in.ExpiresAt
 	if old == nil || (old.DeviceID != nil && in.DeviceID != nil && *old.DeviceID != *in.DeviceID) {
@@ -345,6 +355,25 @@ func (s *server) applyTunnelInput(w http.ResponseWriter, r *http.Request, t *sto
 
 	switch in.Type {
 	case store.TypeHTTPS:
+		scheme, localHost, localPath, err := rules.WebLocalTarget(in.LocalScheme, in.LocalIP, in.LocalPort, in.LocalHTTPSPort, in.LocalPath, in.LocalLoopbackOnly)
+		if err != nil {
+			s.fail(w, "tunnel", err)
+			return false
+		}
+		localPort := in.LocalPort
+		if localPort == 0 {
+			if scheme == store.SchemeHTTPS {
+				localPort = 443
+			} else {
+				localPort = 80
+			}
+		}
+		localHTTPSPort := in.LocalHTTPSPort
+		if scheme == store.SchemeAuto && localHTTPSPort == 0 {
+			localHTTPSPort = 443
+		}
+		t.LocalScheme, t.LocalIP, t.LocalPort, t.LocalHTTPSPort, t.LocalPath = scheme, localHost, localPort, localHTTPSPort, localPath
+		t.LocalTLSSkipVerify = in.LocalTLSSkipVerify && (scheme == store.SchemeHTTPS || scheme == store.SchemeAuto)
 		enableHTTPS := true
 		forceHTTPS := true
 		if old != nil {
@@ -400,6 +429,11 @@ func (s *server) applyTunnelInput(w http.ResponseWriter, r *http.Request, t *sto
 		host := sub + "." + d.Name
 		t.DomainID, t.Subdomain, t.Host, t.RemotePort = &d.ID, &sub, &host, nil
 	case store.TypeTCP, store.TypeUDP, store.TypeTCPUDP:
+		if err := rules.LocalTarget(strings.TrimSpace(in.LocalIP), in.LocalPort, in.LocalLoopbackOnly); err != nil {
+			s.fail(w, "tunnel", err)
+			return false
+		}
+		t.LocalScheme, t.LocalIP, t.LocalPort, t.LocalHTTPSPort, t.LocalPath, t.LocalTLSSkipVerify = "", strings.TrimSpace(in.LocalIP), in.LocalPort, 0, "", false
 		port, err := s.pickPort(ctx, in.Type, in.RemotePort, t.ID)
 		if err != nil {
 			s.fail(w, "tunnel", err)

@@ -145,3 +145,108 @@ func TestWebTunnelHTTPSOptions(t *testing.T) {
 		t.Fatalf("expected 200 proto=http after HTTP interstitial ack, got %d %q", getResp.StatusCode, string(b))
 	}
 }
+
+func TestWebTunnelUpstreamTargets(t *testing.T) {
+	p := newPolicyEnv(t)
+
+	httpBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/subpath/go" {
+			http.Redirect(w, r, "/subpath/done", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "http:"+r.URL.Path+" host="+r.Host)
+	}))
+	defer httpBackend.Close()
+
+	httpsBackend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/subpath/abs" {
+			http.Redirect(w, r, "https://"+r.Host+"/subpath/login", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "https:"+r.URL.Path+" host="+r.Host)
+	}))
+	defer httpsBackend.Close()
+
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	callEdge := func(host, path, xfp string) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest("GET", p.ingress.URL+path, nil)
+		req.Host = host
+		if xfp != "" {
+			req.Header.Set("X-Forwarded-Proto", xfp)
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Upstream HTTPS with self-signed cert: fails when skipVerify=false, succeeds when skipVerify=true,
+	//    and joins /subpath + rewrites Location redirects.
+	var tHTTPS struct{ Tunnel tunnelView }
+	p.admin.must("POST", "/api/v1/tunnels", map[string]any{
+		"userId": p.adminID, "deviceId": p.deviceID, "name": "up-https", "type": "https",
+		"domainId": p.domainID, "subdomain": "up-https",
+		"localScheme": "https", "localIp": "127.0.0.1", "localPort": localPort(t, httpsBackend.URL),
+		"localPath": "/subpath/", "localTlsSkipVerify": false, "enabled": true,
+	}, &tHTTPS)
+	if tHTTPS.Tunnel.LocalScheme != "https" || tHTTPS.Tunnel.LocalPath != "/subpath" {
+		t.Fatalf("unexpected normalized upstream: %+v", tHTTPS.Tunnel)
+	}
+	resp := callEdge("up-https.t.example.com", "/hello", "https")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for unverified self-signed upstream, got %d", resp.StatusCode)
+	}
+
+	// Enable localTlsSkipVerify.
+	p.admin.must("PUT", "/api/v1/tunnels/"+tHTTPS.Tunnel.ID, map[string]any{
+		"userId": p.adminID, "deviceId": p.deviceID, "name": "up-https", "type": "https",
+		"domainId": p.domainID, "subdomain": "up-https",
+		"localScheme": "https", "localIp": "127.0.0.1", "localPort": localPort(t, httpsBackend.URL),
+		"localPath": "/subpath", "localTlsSkipVerify": true, "enabled": true,
+	}, nil)
+	resp = callEdge("up-https.t.example.com", "/hello", "https")
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != "https:/subpath/hello host=up-https.t.example.com" {
+		t.Fatalf("expected 200 https:/subpath/hello, got %d %q", resp.StatusCode, string(b))
+	}
+	resp = callEdge("up-https.t.example.com", "/abs", "https")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "https://up-https.t.example.com/login" {
+		t.Fatalf("expected rewritten Location https://up-https.t.example.com/login, got %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// 2. Auto (protocol passthrough) with separate HTTP & HTTPS ports.
+	var tAuto struct{ Tunnel tunnelView }
+	p.admin.must("POST", "/api/v1/tunnels", map[string]any{
+		"userId": p.adminID, "deviceId": p.deviceID, "name": "up-auto", "type": "https",
+		"domainId": p.domainID, "subdomain": "up-auto",
+		"localScheme": "auto", "localIp": "127.0.0.1",
+		"localPort": localPort(t, httpBackend.URL), "localHttpsPort": localPort(t, httpsBackend.URL),
+		"localPath": "/subpath", "localTlsSkipVerify": true,
+		"enableHttps": true, "forceHttps": false, "enabled": true,
+	}, &tAuto)
+	// Wait for device config push by hitting HTTP then HTTPS.
+	resp = callEdge("up-auto.t.example.com", "/x", "http")
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != "http:/subpath/x host=up-auto.t.example.com" {
+		t.Fatalf("auto http failed: %d %q", resp.StatusCode, string(b))
+	}
+	resp = callEdge("up-auto.t.example.com", "/go", "http")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/done" {
+		t.Fatalf("auto http redirect rewrite failed: %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	resp = callEdge("up-auto.t.example.com", "/y", "https")
+	b, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != "https:/subpath/y host=up-auto.t.example.com" {
+		t.Fatalf("auto https failed: %d %q", resp.StatusCode, string(b))
+	}
+}

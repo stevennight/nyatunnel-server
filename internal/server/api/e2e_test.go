@@ -246,7 +246,7 @@ func (d *fakeDevice) serve(s net.Conn) {
 		tunnelproto.WriteStreamReply(s, tunnelproto.ReplyUnconfirmed)
 		return
 	}
-	local, err := net.Dial(h.Proto, net.JoinHostPort(target.LocalIP, strconv.Itoa(target.LocalPort)))
+	local, err := net.Dial(h.Proto, net.JoinHostPort(target.LocalIP, strconv.Itoa(target.DialPort(h.TLS))))
 	if err != nil {
 		tunnelproto.WriteStreamReply(s, tunnelproto.ReplyDialFailed)
 		return
@@ -304,7 +304,8 @@ func freePort(t *testing.T) int {
 }
 
 func localPort(t *testing.T, rawURL string) int {
-	_, p, _ := net.SplitHostPort(strings.TrimPrefix(rawURL, "http://"))
+	hostport := strings.TrimPrefix(strings.TrimPrefix(rawURL, "https://"), "http://")
+	_, p, _ := net.SplitHostPort(hostport)
 	n, _ := strconv.Atoi(p)
 	return n
 }

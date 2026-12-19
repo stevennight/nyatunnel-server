@@ -5,11 +5,11 @@ import type { FormEvent } from 'react'
 import { FilePlus2 } from 'lucide-react'
 import { cancelRequest, createRequest, describeError, listDevices, listDomains, listRequests, listUsers, rejectRequest } from '../api'
 import { ConfirmDialog, Empty, Loading, Modal, Notice, PageHead, Tag } from '../components/ui'
-import { ago, dateTime, localPortProblem } from '../format'
+import { ago, dateTime, formatLocalTarget, isLoopbackHost, localPortProblem, optionalPortProblem } from '../format'
 import { durationLabel, durations, requestStatuses, tunnelTypes } from '../labels'
 import { POLL_MS } from '../query'
 import { useSession } from '../session'
-import type { Domain, RequestInput, TunnelRequest, TunnelType } from '../types'
+import type { Domain, LocalScheme, RequestInput, TunnelRequest, TunnelType } from '../types'
 import { TunnelForm, formFromRequest } from './tunnels'
 
 type Tab = 'pending' | 'done'
@@ -147,9 +147,18 @@ function RequestCard({
         </dd>
         <dt>{r.payload.type === 'https' ? '期望地址' : '期望端口'}</dt>
         <dd className="mono">{requestedEntry(r, domains)}</dd>
-        <dt>本地目标</dt>
+        <dt>转发目标</dt>
         <dd className="mono">
-          {r.payload.localIp}:{r.payload.localPort}
+          {formatLocalTarget(r.payload)}
+          {!isLoopbackHost(r.payload.localIp) && (
+            <>
+              {' '}
+              <Tag tone="warn">非本机目标</Tag>
+              {admin && r.status === 'pending' && (
+                <div className="hint warn-text">目标不是本机回环地址（可能是内网其他主机或外部域名），审批时请确认风险。</div>
+              )}
+            </>
+          )}
         </dd>
         <dt>期望时长</dt>
         <dd>{durationLabel(r.payload.durationHours)}</dd>
@@ -269,8 +278,11 @@ type RequestFormState = {
   sub: string
   otherDomain: string
   remotePort: string
+  localScheme: LocalScheme
   localIp: string
   localPort: string
+  localHttpsPort: string
+  localPath: string
   durationHours: number
   deviceId: string
   reason: string
@@ -293,8 +305,11 @@ export function RequestForm({ initial = {}, onClose }: { initial?: Partial<Reque
       sub: prefix && sub.startsWith(prefix) ? sub.slice(prefix.length) : sub,
       otherDomain: initial.customDomain ?? '',
       remotePort: initial.remotePort ? String(initial.remotePort) : '',
+      localScheme: initial.localScheme ?? 'http',
       localIp: initial.localIp || '127.0.0.1',
       localPort: initial.localPort ? String(initial.localPort) : '',
+      localHttpsPort: initial.localHttpsPort ? String(initial.localHttpsPort) : '',
+      localPath: initial.localPath ?? '',
       durationHours: initial.durationHours ?? 24 * 7,
       deviceId: initial.deviceId ?? '',
       reason: initial.reason ?? '',
@@ -326,10 +341,24 @@ export function RequestForm({ initial = {}, onClose }: { initial?: Partial<Reque
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
-    const portProblem = localPortProblem(f.localPort)
-    if (portProblem) return setProblem(portProblem)
-    const localPort = Number(f.localPort)
-    if (!f.localIp.trim()) return setProblem('请填写本地地址')
+    if (!f.localIp.trim()) return setProblem('请填写转发目标地址')
+    let localPort = 0
+    let localHttpsPort = 0
+    if (f.type === 'https') {
+      const p1 = optionalPortProblem(f.localPort, f.localScheme === 'auto' ? 'HTTP 端口' : '目标端口')
+      if (p1) return setProblem(p1)
+      localPort = f.localPort.trim() ? Number(f.localPort) : f.localScheme === 'https' ? 443 : 80
+      if (f.localScheme === 'auto') {
+        const p2 = optionalPortProblem(f.localHttpsPort, 'HTTPS 端口')
+        if (p2) return setProblem(p2)
+        localHttpsPort = f.localHttpsPort.trim() ? Number(f.localHttpsPort) : 443
+      }
+      if (f.localPath.trim() && !f.localPath.trim().startsWith('/')) return setProblem('子路径必须以 / 开头，例如 /subpath')
+    } else {
+      const portProblem = localPortProblem(f.localPort)
+      if (portProblem) return setProblem(portProblem)
+      localPort = Number(f.localPort)
+    }
     if (!f.reason.trim()) return setProblem('请填写申请理由，方便管理员判断')
     const body: RequestInput = {
       type: f.type,
@@ -337,6 +366,11 @@ export function RequestForm({ initial = {}, onClose }: { initial?: Partial<Reque
       localPort,
       durationHours: f.durationHours,
       reason: f.reason.trim(),
+    }
+    if (f.type === 'https') {
+      body.localScheme = f.localScheme
+      if (f.localScheme === 'auto') body.localHttpsPort = localHttpsPort
+      if (f.localPath.trim()) body.localPath = f.localPath.trim()
     }
     if (f.name.trim()) body.name = f.name.trim().toLowerCase()
     if (f.deviceId) body.deviceId = f.deviceId
@@ -439,14 +473,56 @@ export function RequestForm({ initial = {}, onClose }: { initial?: Partial<Reque
               <input id="rq-port" className="inp mono narrow" inputMode="numeric" value={f.remotePort} onChange={(e) => set('remotePort', e.target.value)} placeholder="自动" />
             </div>
           )}
-          <div className="row">
-            <label htmlFor="rq-ip">本地目标</label>
-            <div className="inline">
-              <input id="rq-ip" className="inp mono" value={f.localIp} onChange={(e) => set('localIp', e.target.value)} />
-              <span>:</span>
-              <input className="inp mono narrow" aria-label="本地端口" inputMode="numeric" value={f.localPort} onChange={(e) => set('localPort', e.target.value)} placeholder="端口" />
+          {f.type === 'https' ? (
+            <>
+              <div className="row">
+                <label htmlFor="rq-scheme">上游协议</label>
+                <select id="rq-scheme" className="inp" value={f.localScheme} onChange={(e) => set('localScheme', e.target.value as LocalScheme)}>
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                  <option value="auto">协议透传（HTTP→HTTP，HTTPS→HTTPS）</option>
+                </select>
+              </div>
+              <div className="row">
+                <label htmlFor="rq-ip">转发目标</label>
+                {f.localScheme === 'auto' ? (
+                  <div className="inline wrap">
+                    <input id="rq-ip" className="inp mono" value={f.localIp} onChange={(e) => set('localIp', e.target.value)} placeholder="127.0.0.1 或 example.com" />
+                    <span>HTTP:</span>
+                    <input className="inp mono narrow" aria-label="HTTP 端口" inputMode="numeric" value={f.localPort} onChange={(e) => set('localPort', e.target.value)} placeholder="80" />
+                    <span>HTTPS:</span>
+                    <input className="inp mono narrow" aria-label="HTTPS 端口" inputMode="numeric" value={f.localHttpsPort} onChange={(e) => set('localHttpsPort', e.target.value)} placeholder="443" />
+                  </div>
+                ) : (
+                  <div className="inline">
+                    <input id="rq-ip" className="inp mono" value={f.localIp} onChange={(e) => set('localIp', e.target.value)} placeholder="127.0.0.1 或 example.com" />
+                    <span>:</span>
+                    <input
+                      className="inp mono narrow"
+                      aria-label="本地端口"
+                      inputMode="numeric"
+                      value={f.localPort}
+                      onChange={(e) => set('localPort', e.target.value)}
+                      placeholder={f.localScheme === 'https' ? '443' : '80'}
+                    />
+                  </div>
+                )}
+              </div>
+              <div className="row">
+                <label htmlFor="rq-path">子路径</label>
+                <input id="rq-path" className="inp mono" value={f.localPath} onChange={(e) => set('localPath', e.target.value)} placeholder="可选，例如 /subpath" />
+              </div>
+            </>
+          ) : (
+            <div className="row">
+              <label htmlFor="rq-ip">本地目标</label>
+              <div className="inline">
+                <input id="rq-ip" className="inp mono" value={f.localIp} onChange={(e) => set('localIp', e.target.value)} />
+                <span>:</span>
+                <input className="inp mono narrow" aria-label="本地端口" inputMode="numeric" value={f.localPort} onChange={(e) => set('localPort', e.target.value)} placeholder="端口" />
+              </div>
             </div>
-          </div>
+          )}
           <div className="row">
             <label htmlFor="rq-duration">期望时长</label>
             <select id="rq-duration" className="inp" value={f.durationHours} onChange={(e) => set('durationHours', Number(e.target.value))}>

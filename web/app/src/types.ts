@@ -132,6 +132,8 @@ type TunnelPolicy = {
   quotaAction: QuotaAction
 }
 
+export type LocalScheme = 'http' | 'https' | 'auto'
+
 export type Tunnel = {
   id: string
   userId: string
@@ -145,8 +147,12 @@ export type Tunnel = {
   host: string | null
   remotePort: number | null
   publicUrl: string
+  localScheme: LocalScheme
   localIp: string
   localPort: number
+  localHttpsPort: number
+  localPath: string
+  localTlsSkipVerify: boolean
   clientCanEditLocal: boolean
   localLoopbackOnly: boolean
   clientCanToggle: boolean
@@ -175,8 +181,12 @@ export type TunnelInput = {
   subdomain: string | null
   /** tcp/udp: null picks a free port from the pool. */
   remotePort: number | null
+  localScheme: LocalScheme
   localIp: string
   localPort: number
+  localHttpsPort: number
+  localPath: string
+  localTlsSkipVerify: boolean
   clientCanEditLocal: boolean
   localLoopbackOnly: boolean
   clientCanToggle: boolean
@@ -277,8 +287,11 @@ export type RequestPayload = {
   subdomain?: string
   customDomain?: string
   remotePort?: number
+  localScheme?: LocalScheme
   localIp: string
   localPort: number
+  localHttpsPort?: number
+  localPath?: string
   /** 0 or missing = permanent. */
   durationHours?: number
 }

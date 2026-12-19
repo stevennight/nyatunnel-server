@@ -111,14 +111,17 @@ type TunnelRequest struct {
 
 // RequestPayload is what was asked for.
 type RequestPayload struct {
-	Type          string `json:"type"`
-	Name          string `json:"name,omitempty"`
-	DomainID      string `json:"domainId,omitempty"`
-	Subdomain     string `json:"subdomain,omitempty"`
-	CustomDomain  string `json:"customDomain,omitempty"`
-	RemotePort    int    `json:"remotePort,omitempty"`
-	LocalIP       string `json:"localIp"`
-	LocalPort     int    `json:"localPort"`
+	Type           string `json:"type"`
+	Name           string `json:"name,omitempty"`
+	DomainID       string `json:"domainId,omitempty"`
+	Subdomain      string `json:"subdomain,omitempty"`
+	CustomDomain   string `json:"customDomain,omitempty"`
+	RemotePort     int    `json:"remotePort,omitempty"`
+	LocalScheme    string `json:"localScheme,omitempty"`
+	LocalIP        string `json:"localIp"`
+	LocalPort      int    `json:"localPort"`
+	LocalHTTPSPort int    `json:"localHttpsPort,omitempty"`
+	LocalPath      string `json:"localPath,omitempty"`
 	DurationHours int    `json:"durationHours,omitempty"` // 0 = permanent
 }
 

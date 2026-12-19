@@ -14,6 +14,13 @@ const (
 	TypeTCPUDP = "tcpudp" // one remote port, both protocols
 )
 
+// Upstream schemes for Web (type = "https") tunnels.
+const (
+	SchemeHTTP  = "http"
+	SchemeHTTPS = "https"
+	SchemeAuto  = "auto" // follow visitor protocol: http -> http, https -> https
+)
+
 // UsesTCP reports whether a tunnel type listens for TCP on its remote port.
 func UsesTCP(t string) bool { return t == TypeTCP || t == TypeTCPUDP }
 
@@ -31,8 +38,12 @@ type Tunnel struct {
 	Subdomain          *string
 	Host               *string // https: subdomain.domain
 	RemotePort         *int    // tcp/udp
-	LocalIP            string
-	LocalPort          int
+	LocalScheme        string  // web: http, https, auto
+	LocalIP            string  // IP address or host name
+	LocalPort          int     // port (or HTTP port in auto mode; 0 = default 80/443 for web)
+	LocalHTTPSPort     int     // web auto mode: HTTPS port (0 = default 443)
+	LocalPath          string  // web: optional upstream subpath prefix, e.g. /subpath
+	LocalTLSSkipVerify bool    // web: skip upstream TLS certificate verification
 	ClientCanEditLocal bool
 	LocalLoopbackOnly  bool
 	ClientCanToggle    bool
@@ -105,7 +116,8 @@ func (t *Tunnel) Live(now int64) bool {
 const tunnelCols = `id, user_id, device_id, name, type, domain_id, subdomain, host, remote_port, local_ip, local_port,
 	client_can_edit_local, local_loopback_only, client_can_toggle, enabled, paused_by_client, note, expires_at, created_at, updated_at,
 	access_policy, access_password_hash, basic_username, policy_rev, ip_allowlist, interstitial, host_rewrite,
-	bandwidth_kbps, max_conns, monthly_quota_mb, quota_action, login_access, login_users, enable_https, force_https`
+	bandwidth_kbps, max_conns, monthly_quota_mb, quota_action, login_access, login_users, enable_https, force_https,
+	local_scheme, local_https_port, local_path, local_tls_skip_verify`
 
 func scanTunnel(row interface{ Scan(...any) error }) (*Tunnel, error) {
 	var t Tunnel
@@ -114,7 +126,8 @@ func scanTunnel(row interface{ Scan(...any) error }) (*Tunnel, error) {
 		&t.LocalIP, &t.LocalPort, &t.ClientCanEditLocal, &t.LocalLoopbackOnly, &t.ClientCanToggle, &t.Enabled, &t.PausedByClient,
 		&t.Note, &t.ExpiresAt, &t.CreatedAt, &t.UpdatedAt,
 		&t.AccessPolicy, &t.AccessPasswordHash, &t.BasicUsername, &t.PolicyRev, &t.IPAllowlist, &t.Interstitial, &t.HostRewrite,
-		&t.BandwidthKbps, &t.MaxConns, &t.MonthlyQuotaMB, &t.QuotaAction, &t.LoginAccess, &loginUsers, &t.EnableHTTPS, &t.ForceHTTPS); err != nil {
+		&t.BandwidthKbps, &t.MaxConns, &t.MonthlyQuotaMB, &t.QuotaAction, &t.LoginAccess, &loginUsers, &t.EnableHTTPS, &t.ForceHTTPS,
+		&t.LocalScheme, &t.LocalHTTPSPort, &t.LocalPath, &t.LocalTLSSkipVerify); err != nil {
 		return nil, notFoundOr(err)
 	}
 	_ = json.Unmarshal([]byte(loginUsers), &t.LoginUsers)
@@ -175,8 +188,11 @@ func (s *Store) SaveTunnel(ctx context.Context, t *Tunnel) error {
 	if t.LoginAccess == "" {
 		t.LoginAccess = LoginOwner
 	}
+	if t.Type == TypeHTTPS && t.LocalScheme == "" {
+		t.LocalScheme = SchemeHTTP
+	}
 	loginUsers, _ := json.Marshal(nonNil(t.LoginUsers))
-	_, err := s.db.ExecContext(ctx, `INSERT INTO tunnels (`+tunnelCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO tunnels (`+tunnelCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, device_id = excluded.device_id, name = excluded.name, type = excluded.type,
 		domain_id = excluded.domain_id, subdomain = excluded.subdomain, host = excluded.host, remote_port = excluded.remote_port,
 		local_ip = excluded.local_ip, local_port = excluded.local_port, client_can_edit_local = excluded.client_can_edit_local,
@@ -186,11 +202,14 @@ func (s *Store) SaveTunnel(ctx context.Context, t *Tunnel) error {
 		policy_rev = excluded.policy_rev, ip_allowlist = excluded.ip_allowlist, interstitial = excluded.interstitial, host_rewrite = excluded.host_rewrite,
 		bandwidth_kbps = excluded.bandwidth_kbps, max_conns = excluded.max_conns, monthly_quota_mb = excluded.monthly_quota_mb,
 		quota_action = excluded.quota_action, login_access = excluded.login_access, login_users = excluded.login_users,
-		enable_https = excluded.enable_https, force_https = excluded.force_https`,
+		enable_https = excluded.enable_https, force_https = excluded.force_https,
+		local_scheme = excluded.local_scheme, local_https_port = excluded.local_https_port,
+		local_path = excluded.local_path, local_tls_skip_verify = excluded.local_tls_skip_verify`,
 		t.ID, t.UserID, t.DeviceID, t.Name, t.Type, t.DomainID, t.Subdomain, t.Host, t.RemotePort, t.LocalIP, t.LocalPort,
 		t.ClientCanEditLocal, t.LocalLoopbackOnly, t.ClientCanToggle, t.Enabled, t.PausedByClient, t.Note, t.ExpiresAt, t.CreatedAt, t.UpdatedAt,
 		t.AccessPolicy, t.AccessPasswordHash, t.BasicUsername, t.PolicyRev, t.IPAllowlist, t.Interstitial, t.HostRewrite,
-		t.BandwidthKbps, t.MaxConns, t.MonthlyQuotaMB, t.QuotaAction, t.LoginAccess, string(loginUsers), t.EnableHTTPS, t.ForceHTTPS)
+		t.BandwidthKbps, t.MaxConns, t.MonthlyQuotaMB, t.QuotaAction, t.LoginAccess, string(loginUsers), t.EnableHTTPS, t.ForceHTTPS,
+		t.LocalScheme, t.LocalHTTPSPort, t.LocalPath, t.LocalTLSSkipVerify)
 	return conflictOr(err)
 }
 

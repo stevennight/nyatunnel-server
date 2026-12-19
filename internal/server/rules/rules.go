@@ -117,31 +117,155 @@ func Port(p int) error {
 	return nil
 }
 
-// LocalTarget validates the address a device dials. With loopbackOnly only 127.0.0.0/8 and ::1 are
-// allowed (keeps a tunnel from exposing other machines of the device's network). "localhost" is
-// accepted and means loopback.
+// LocalTarget validates the address a device dials for TCP/UDP tunnels. With loopbackOnly only
+// 127.0.0.0/8 and ::1 are allowed (keeps a tunnel from exposing other machines of the device's
+// network). "localhost" is accepted and means loopback.
 func LocalTarget(ip string, port int, loopbackOnly bool) error {
 	if err := Port(port); err != nil {
 		return err
 	}
-	if ip == "localhost" {
-		return nil
-	}
-	a, err := netip.ParseAddr(ip)
-	if err != nil || a.Zone() != "" {
-		return fail("invalid_local_ip", "本地地址必须是 IP 地址或 localhost")
-	}
-	a = a.Unmap()
-	if a.IsUnspecified() || a.IsMulticast() {
-		return fail("invalid_local_ip", "本地地址不能是 0.0.0.0 或组播地址")
-	}
-	if loopbackOnly && !a.IsLoopback() {
-		return fail("local_not_loopback", "该隧道只允许本机回环地址（127.0.0.1 / ::1）")
-	}
-	return nil
+	_, err := validateLocalHost(ip, loopbackOnly, false)
+	return err
 }
 
 // LocalTargetAllowed is the device-side twin of LocalTarget's loopback rule.
 func LocalTargetAllowed(ip string, loopbackOnly bool) bool {
 	return LocalTarget(ip, 1, loopbackOnly) == nil
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP (127.0.0.0/8 or ::1).
+func IsLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil || a.Zone() != "" {
+		return false
+	}
+	return a.Unmap().IsLoopback()
+}
+
+// IsHostName reports whether s is a valid DNS host name (single-label internal host or FQDN).
+func IsHostName(s string) bool {
+	s = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	allDigits := true
+	for _, l := range labels {
+		if !domainLabel.MatchString(l) {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			if l[i] < '0' || l[i] > '9' {
+				allDigits = false
+			}
+		}
+	}
+	// Reject numeric-only dotted names like "999.999.999.999" that look like broken IPv4s.
+	return !allDigits
+}
+
+func validateLocalHost(host string, loopbackOnly, allowDomain bool) (string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", fail("invalid_local_ip", "请填写本地目标地址")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return "localhost", nil
+	}
+	if a, err := netip.ParseAddr(host); err == nil {
+		if a.Zone() != "" {
+			return "", fail("invalid_local_ip", "本地地址不能包含网卡区域后缀")
+		}
+		a = a.Unmap()
+		if a.IsUnspecified() || a.IsMulticast() {
+			return "", fail("invalid_local_ip", "本地地址不能是 0.0.0.0 或组播地址")
+		}
+		if loopbackOnly && !a.IsLoopback() {
+			return "", fail("local_not_loopback", "该隧道只允许本机回环地址（127.0.0.1 / ::1）")
+		}
+		return host, nil
+	}
+	if !allowDomain {
+		return "", fail("invalid_local_ip", "本地地址必须是 IP 地址或 localhost")
+	}
+	if loopbackOnly {
+		return "", fail("local_not_loopback", "该隧道只允许本机回环地址（127.0.0.1 / ::1），不能使用外部域名")
+	}
+	norm := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !IsHostName(norm) {
+		return "", fail("invalid_local_ip", "目标地址必须是有效的 IP 地址或域名")
+	}
+	return norm, nil
+}
+
+// NormalizeLocalPath validates and normalizes an optional upstream subpath (e.g. "/subpath").
+// Empty string or "/" means root (returns "").
+func NormalizeLocalPath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "/" {
+		return "", nil
+	}
+	if len(p) > 256 {
+		return "", fail("invalid_local_path", "子路径长度不能超过 256 个字符")
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", fail("invalid_local_path", "子路径必须以 / 开头")
+	}
+	if strings.ContainsAny(p, "?#\\ \t\r\n") {
+		return "", fail("invalid_local_path", "子路径不能包含空格、?、# 或反斜杠")
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return "", fail("invalid_local_path", "子路径包含无效控制字符")
+		}
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "", nil
+	}
+	for _, seg := range strings.Split(p[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fail("invalid_local_path", "子路径不能包含空段或 . / ..")
+		}
+	}
+	return p, nil
+}
+
+// WebLocalTarget validates and normalizes the upstream target of an HTTP/HTTPS (Web) tunnel.
+func WebLocalTarget(scheme, host string, port, httpsPort int, path string, loopbackOnly bool) (normScheme, normHost, normPath string, err error) {
+	normScheme = strings.ToLower(strings.TrimSpace(scheme))
+	if normScheme == "" {
+		normScheme = "http"
+	}
+	switch normScheme {
+	case "http", "https", "auto":
+	default:
+		return "", "", "", fail("invalid_local_scheme", "上游协议必须是 http、https 或 auto")
+	}
+	normHost, err = validateLocalHost(host, loopbackOnly, true)
+	if err != nil {
+		return "", "", "", err
+	}
+	if port != 0 {
+		if err := Port(port); err != nil {
+			return "", "", "", err
+		}
+	}
+	if httpsPort != 0 {
+		if normScheme != "auto" {
+			return "", "", "", fail("invalid_local_https_port", "仅在协议透传（auto）模式下支持单独设置 HTTPS 端口")
+		}
+		if err := Port(httpsPort); err != nil {
+			return "", "", "", err
+		}
+	}
+	normPath, err = NormalizeLocalPath(path)
+	if err != nil {
+		return "", "", "", err
+	}
+	return normScheme, normHost, normPath, nil
 }

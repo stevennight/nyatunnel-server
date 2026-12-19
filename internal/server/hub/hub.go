@@ -220,7 +220,9 @@ func (h *Hub) PublicURL(t *store.Tunnel) string {
 // ProtoTunnel converts a stored tunnel to its wire form.
 func (h *Hub) ProtoTunnel(t *store.Tunnel) tunnelproto.Tunnel {
 	pt := tunnelproto.Tunnel{
-		ID: t.ID, Name: t.Name, Type: t.Type, PublicURL: h.PublicURL(t), LocalIP: t.LocalIP, LocalPort: t.LocalPort,
+		ID: t.ID, Name: t.Name, Type: t.Type, PublicURL: h.PublicURL(t),
+		LocalScheme: t.LocalScheme, LocalIP: t.LocalIP, LocalPort: t.LocalPort,
+		LocalHTTPSPort: t.LocalHTTPSPort, LocalPath: t.LocalPath, LocalTLSSkipVerify: t.LocalTLSSkipVerify,
 		Enabled: t.Enabled, PausedByClient: t.PausedByClient,
 		Permissions: tunnelproto.Permissions{EditLocal: t.ClientCanEditLocal, LoopbackOnly: t.LocalLoopbackOnly, Toggle: t.ClientCanToggle},
 		Display:     tunnelproto.Display{AccessPolicy: t.AccessPolicy, Limits: limitsSummary(t)},
@@ -285,6 +287,12 @@ var ErrOffline = errors.New("device offline")
 
 // Dial opens a data stream to a device and waits for its verdict. The returned conn carries the payload.
 func (h *Hub) Dial(ctx context.Context, deviceID, tunnelID, proto, remoteAddr string) (net.Conn, error) {
+	return h.DialStream(ctx, deviceID, tunnelID, proto, false, remoteAddr)
+}
+
+// DialStream opens a data stream with an optional TLS flag (used by auto-scheme Web tunnels to
+// select the upstream HTTPS port).
+func (h *Hub) DialStream(ctx context.Context, deviceID, tunnelID, proto string, tls bool, remoteAddr string) (net.Conn, error) {
 	h.mu.Lock()
 	s := h.sessions[deviceID]
 	h.mu.Unlock()
@@ -300,7 +308,7 @@ func (h *Hub) Dial(ctx context.Context, deviceID, tunnelID, proto, remoteAddr st
 		deadline = d
 	}
 	_ = stream.SetDeadline(deadline)
-	if err := tunnelproto.WriteStreamHeader(stream, tunnelproto.StreamHeader{TunnelID: tunnelID, Proto: proto, RemoteAddr: remoteAddr}); err != nil {
+	if err := tunnelproto.WriteStreamHeader(stream, tunnelproto.StreamHeader{TunnelID: tunnelID, Proto: proto, TLS: tls, RemoteAddr: remoteAddr}); err != nil {
 		stream.Close()
 		return nil, err
 	}
@@ -528,23 +536,57 @@ func (h *Hub) applyUpdate(ctx context.Context, s *Session, u *tunnelproto.Tunnel
 		return store.ErrNotFound
 	}
 	var changes []string
-	if u.LocalIP != nil || u.LocalPort != nil {
+	localChanged := u.LocalScheme != nil || u.LocalIP != nil || u.LocalPort != nil || u.LocalHTTPSPort != nil || u.LocalPath != nil || u.LocalTLSSkipVerify != nil
+	if localChanged {
 		if !t.ClientCanEditLocal {
 			h.auditDevice(ctx, s, "tunnel.update_denied", t.ID, "local target")
 			return errNotAllowed
 		}
-		ip, port := t.LocalIP, t.LocalPort
+		scheme, ip, port, httpsPort, path, skipVerify := t.LocalScheme, t.LocalIP, t.LocalPort, t.LocalHTTPSPort, t.LocalPath, t.LocalTLSSkipVerify
+		if u.LocalScheme != nil {
+			scheme = *u.LocalScheme
+		}
 		if u.LocalIP != nil {
 			ip = *u.LocalIP
 		}
 		if u.LocalPort != nil {
 			port = *u.LocalPort
 		}
-		if err := rules.LocalTarget(ip, port, t.LocalLoopbackOnly); err != nil {
-			return err
+		if u.LocalHTTPSPort != nil {
+			httpsPort = *u.LocalHTTPSPort
 		}
-		changes = append(changes, fmt.Sprintf("local %s:%d -> %s:%d", t.LocalIP, t.LocalPort, ip, port))
-		t.LocalIP, t.LocalPort = ip, port
+		if u.LocalPath != nil {
+			path = *u.LocalPath
+		}
+		if u.LocalTLSSkipVerify != nil {
+			skipVerify = *u.LocalTLSSkipVerify
+		}
+		if t.Type == store.TypeHTTPS {
+			var err error
+			scheme, ip, path, err = rules.WebLocalTarget(scheme, ip, port, httpsPort, path, t.LocalLoopbackOnly)
+			if err != nil {
+				return err
+			}
+			if port == 0 {
+				if scheme == store.SchemeHTTPS {
+					port = 443
+				} else {
+					port = 80
+				}
+			}
+			if scheme == store.SchemeAuto && httpsPort == 0 {
+				httpsPort = 443
+			}
+			skipVerify = skipVerify && (scheme == store.SchemeHTTPS || scheme == store.SchemeAuto)
+			changes = append(changes, fmt.Sprintf("local %s://%s:%d%s -> %s://%s:%d%s", t.LocalScheme, t.LocalIP, t.LocalPort, t.LocalPath, scheme, ip, port, path))
+			t.LocalScheme, t.LocalIP, t.LocalPort, t.LocalHTTPSPort, t.LocalPath, t.LocalTLSSkipVerify = scheme, ip, port, httpsPort, path, skipVerify
+		} else {
+			if err := rules.LocalTarget(ip, port, t.LocalLoopbackOnly); err != nil {
+				return err
+			}
+			changes = append(changes, fmt.Sprintf("local %s:%d -> %s:%d", t.LocalIP, t.LocalPort, ip, port))
+			t.LocalIP, t.LocalPort = ip, port
+		}
 	}
 	if u.PausedByClient != nil {
 		if !t.ClientCanToggle {

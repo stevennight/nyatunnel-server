@@ -231,6 +231,7 @@ describe('self-service tunnels for normal users', () => {
       name: 'alice-blog',
       domainId: 'dom_1',
       subdomain: 'alice-blog',
+      localScheme: 'http',
       localIp: '127.0.0.1',
       localPort: 3000,
       durationHours: 0,
